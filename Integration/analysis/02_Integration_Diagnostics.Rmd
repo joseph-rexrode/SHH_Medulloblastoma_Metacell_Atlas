@@ -1,0 +1,403 @@
+---
+title: "02 — Integration Diagnostics"
+output: html_document
+---
+
+Purpose: quantify how well the Ghasemi + Riemondy (+ Gold later) SuperCell
+integration in `01_SuperCell_Integration.Rmd` is working, and document
+modality / feature differences between datasets. Re-run after every change to
+integration settings; each run appends one row to a running scorecard.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 10, fig.height = 5)
+
+library(here)
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(patchwork)
+library(Matrix)
+library(pheatmap)
+```
+
+## 0. Config (edit this chunk only)
+
+```{r config}
+
+# Label for this run; shows up in the scorecard
+run_label <- "Ghasemi+Riemondy | harmony theta(5,2) | res0.25 | shared feats | lambda(1.5)"
+
+# Integrated SuperCell object saved from 01 (see the saveRDS line in the notes)
+merged_path <- file.path(here(), "Integration", "results", "scs_merged.rds")
+
+# Metadata columns on the merged SuperCell object
+dataset_col <- "dataset"
+patient_col <- "pt_id"
+cluster_col <- "seurat_clusters"
+label_col   <- NULL  # Riemondy SHH-A1..C2; set NULL if not on metacells
+
+ndim <- 30   # must match the dims used in 01
+
+# Single-cell objects for the modality diagnostics (section 3).
+# Set to NULL / adjust to your real paths. Gold is optional.
+sc_paths <- list(
+  Ghasemi  = list(dir  = file.path(here(), "Ghasemi_analysis", "results"),   # TODO: folder holding *_res/*_object.rds
+                  pattern = "_object\\.rds$", modality = "snRNA"),
+  Riemondy = list(file = file.path(here(), "Riemondy_analysis", "results", "Riemondy_object.rds"),
+                  modality = "scRNA"),
+  Gold     = NULL                                                             # TODO: e.g. list(file = ".../Gold_merged.rds", modality = "snRNA")
+)
+
+out_dir <- file.path(here(), "Integration", "results", "diagnostics")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+## 1. Load merged object
+
+```{r load}
+scs_merged <- readRDS(merged_path)
+meta <- scs_merged@meta.data
+
+stopifnot(dataset_col %in% colnames(meta), patient_col %in% colnames(meta))
+has_label <- !is.null(label_col) && label_col %in% colnames(meta) && any(!is.na(meta[[label_col]]))
+if (!has_label) message("No usable label column on metacells -> cLISI / label sections skipped.")
+
+emb_pca     <- Embeddings(scs_merged, "pca")[, 1:ndim]
+emb_harmony <- Embeddings(scs_merged, "harmony")[, 1:ndim]
+
+table(meta[[dataset_col]])
+```
+
+## 2. Feature-name audit
+
+Checks the shared-feature step in 01. The regex `\\.[0-9]+$` also strips real
+gene names such as `AC016768.1`, `RP11-306D13.3`, `CTC-471J1.9`, and the
+cleaned names are then used to subset objects whose rownames still carry the
+original names, so those genes can be silently dropped.
+
+```{r feature-audit}
+
+sc_files <- list.files(here(), pattern = "_scObject\\.rds$",
+                       recursive = TRUE, full.names = TRUE)
+feature_list <- lapply(sc_files, function(f) rownames(readRDS(f)))
+names(feature_list) <- basename(dirname(sc_files))
+
+suffix_pattern <- "\\.[0-9]+$"
+
+# What 01 currently does
+clean_feature_list <- lapply(feature_list, function(x) sub(suffix_pattern, "", x))
+shared_clean <- Reduce(intersect, clean_feature_list)
+
+# Exact-name intersection
+shared_raw <- Reduce(intersect, feature_list)
+
+# Cleaned names that don't exist as rownames in some object
+# (obj[shared_clean, ] will not find these)
+not_found <- sapply(feature_list, function(f) sum(!shared_clean %in% f))
+
+# Exact-shared names with a numeric suffix (candidates for wrongly-stripped real genes)
+suffix_shared <- grep(suffix_pattern, shared_raw, value = TRUE)
+
+# Suffix only treated as a duplicate-symbol artifact if the base symbol is also present
+strip_dups <- function(f) {
+  is_dup <- grepl(suffix_pattern, f) & sub(suffix_pattern, "", f) %in% f
+  f[!is_dup]
+}
+shared_fixed <- Reduce(intersect, lapply(feature_list, strip_dups))
+
+audit <- data.frame(
+  metric = c("features per object (min)", "features per object (max)",
+             "shared: exact names", "shared: current 01 logic (cleaned names)",
+             "shared: duplicate-aware suffix handling",
+             "exact-shared features with numeric suffix",
+             "cleaned-shared names missing from at least one object's rownames"),
+  value = c(min(lengths(feature_list)), max(lengths(feature_list)),
+            length(shared_raw), length(shared_clean), length(shared_fixed),
+            length(suffix_shared), max(not_found))
+)
+audit
+head(suffix_shared, 30)
+write.csv(audit, file.path(out_dir, "feature_audit.csv"), row.names = FALSE)
+```
+
+## 3. Modality / QC diagnostics (single-cell level)
+
+Pulls only the metadata from the per-dataset single-cell objects. These objects
+are post-QC, so the distributions reflect each dataset's different filters as
+well as modality. That is part of the point, but don't read them as raw
+snRNA vs scRNA biology.
+
+```{r modality}
+qc_cols <- c("nCount_RNA", "nFeature_RNA", "percent.mt")
+
+get_qc <- function(path, label, modality) {
+  obj <- readRDS(path)
+  md  <- obj@meta.data[, intersect(qc_cols, colnames(obj@meta.data)), drop = FALSE]
+  rm(obj); invisible(gc())
+  md$dataset <- label
+  md$modality <- modality
+  md
+}
+
+qc_list <- list()
+for (nm in names(sc_paths)) {
+  spec <- sc_paths[[nm]]
+  if (is.null(spec)) next
+  files <- if (!is.null(spec$file)) spec$file else
+    list.files(spec$dir, pattern = spec$pattern, recursive = TRUE, full.names = TRUE)
+  files <- files[file.exists(files)]
+  if (length(files) == 0) { message("No files found for ", nm, " - skipping"); next }
+  qc_list[[nm]] <- bind_rows(lapply(files, get_qc, label = nm, modality = spec$modality))
+}
+
+qc <- bind_rows(qc_list) %>% mutate(complexity = nFeature_RNA / nCount_RNA)
+
+qc_summary <- qc %>%
+  group_by(dataset, modality) %>%
+  summarise(n_cells = n(),
+            across(c(nCount_RNA, nFeature_RNA, percent.mt, complexity),
+                   list(median = ~median(.x, na.rm = TRUE)), .names = "{.col}_{.fn}"),
+            .groups = "drop")
+qc_summary
+write.csv(qc_summary, file.path(out_dir, "qc_summary_by_dataset.csv"), row.names = FALSE)
+
+qc_long <- qc %>%
+  pivot_longer(c(nCount_RNA, nFeature_RNA, percent.mt, complexity),
+               names_to = "metric", values_to = "value")
+
+p_qc <- ggplot(qc_long, aes(dataset, value, fill = modality)) +
+  geom_violin(scale = "width") +
+  facet_wrap(~metric, scales = "free_y", nrow = 1) +
+  theme_classic() +
+  labs(x = NULL, y = NULL, title = "Post-QC cell metrics by dataset")
+p_qc
+ggsave(file.path(out_dir, "qc_by_dataset.png"), p_qc, width = 12, height = 4, bg = "white")
+```
+
+## 4. LISI: before vs after Harmony
+
+iLISI (dataset, patient): higher = better mixing. The ceiling is the effective
+number of groups given their sizes, so values are also reported relative to
+that "perfect mixing" reference. Patients are nested inside datasets, so the
+patient iLISI is a stricter bar than the dataset iLISI.
+
+cLISI (Riemondy subpopulation): lower = labels stay separated. It is computed
+among labelled metacells only, so it tests whether Harmony blurred Riemondy's
+own biology. Compare before to after rather than reading the absolute value.
+
+```{r lisi}
+# Local LISI implementation (same method as Korsunsky et al. 2019 / the `lisi`
+# package; harmony no longer exports compute_lisi). Uses RANN, which Seurat
+# already depends on. For each cell: find k = 3 * perplexity neighbours, set a
+# Gaussian kernel bandwidth per cell so the neighbour weights have entropy
+# log(perplexity), then LISI = 1 / sum_over_labels(weight_on_label^2).
+compute_lisi_local <- function(X, meta_data, label_colnames, perplexity = 30,
+                               tol = 1e-5, max_iter = 50) {
+  X <- as.matrix(X)
+  N <- nrow(X)
+  k <- min(perplexity * 3, N - 1)
+  nn  <- RANN::nn2(X, k = k + 1)
+  idx <- nn$nn.idx[, -1, drop = FALSE]
+  d2  <- nn$nn.dists[, -1, drop = FALSE]^2
+  logU <- log(perplexity)
+
+  # per-cell neighbour weights
+  P <- matrix(0, N, k)
+  for (i in seq_len(N)) {
+    d <- d2[i, ] - d2[i, 1]            # shift for numerical stability
+    beta <- 1; bmin <- -Inf; bmax <- Inf
+    for (it in seq_len(max_iter)) {
+      w <- exp(-beta * d)
+      sw <- sum(w)
+      H <- log(sw) + beta * sum(d * w) / sw
+      diff <- H - logU
+      if (abs(diff) < tol) break
+      if (diff > 0) {                  # entropy too high -> sharpen kernel
+        bmin <- beta
+        beta <- if (is.infinite(bmax)) beta * 2 else (beta + bmax) / 2
+      } else {
+        bmax <- beta
+        beta <- if (is.infinite(bmin)) beta / 2 else (beta + bmin) / 2
+      }
+    }
+    P[i, ] <- w / sw
+  }
+
+  out <- sapply(label_colnames, function(col) {
+    lab <- as.integer(factor(meta_data[[col]]))
+    vapply(seq_len(N), function(i) {
+      1 / sum(rowsum(P[i, ], lab[idx[i, ]])^2)
+    }, numeric(1))
+  })
+  out <- as.data.frame(out)
+  colnames(out) <- label_colnames
+  out
+}
+
+run_lisi <- function(emb, md, cols, perplexity = 30) {
+  compute_lisi_local(emb, md[, cols, drop = FALSE], cols, perplexity = perplexity)
+}
+
+perfect_ilisi <- function(x) 1 / sum(prop.table(table(x))^2)
+
+ilisi_cols <- c(dataset_col, patient_col)
+
+ilisi <- bind_rows(
+  mutate(run_lisi(emb_pca,     meta, ilisi_cols), stage = "Before (PCA)"),
+  mutate(run_lisi(emb_harmony, meta, ilisi_cols), stage = "After (Harmony)")
+) %>%
+  pivot_longer(all_of(ilisi_cols), names_to = "variable", values_to = "lisi") %>%
+  mutate(stage = factor(stage, levels = c("Before (PCA)", "After (Harmony)")),
+         type = "iLISI")
+
+lisi_all <- ilisi
+
+if (has_label) {
+  keep <- !is.na(meta[[label_col]])
+  clisi <- bind_rows(
+    mutate(run_lisi(emb_pca[keep, ],     meta[keep, ], label_col), stage = "Before (PCA)"),
+    mutate(run_lisi(emb_harmony[keep, ], meta[keep, ], label_col), stage = "After (Harmony)")
+  ) %>%
+    pivot_longer(all_of(label_col), names_to = "variable", values_to = "lisi") %>%
+    mutate(stage = factor(stage, levels = c("Before (PCA)", "After (Harmony)")),
+           type = "cLISI")
+  lisi_all <- bind_rows(ilisi, clisi)
+}
+
+p_lisi <- ggplot(lisi_all, aes(stage, lisi, fill = stage)) +
+  geom_violin(scale = "width") +
+  geom_boxplot(width = 0.15, outlier.shape = NA, fill = "white") +
+  facet_wrap(~type + variable, scales = "free_y", nrow = 1) +
+  scale_fill_manual(values = c("grey70", "steelblue")) +
+  theme_classic() + theme(legend.position = "none") +
+  labs(x = NULL, y = "LISI", title = "Integration quality (per metacell)")
+p_lisi
+ggsave(file.path(out_dir, "lisi_before_after.png"), p_lisi, width = 11, height = 4.5, bg = "white")
+
+lisi_summary <- lisi_all %>%
+  group_by(type, variable, stage) %>%
+  summarise(median_lisi = median(lisi), .groups = "drop") %>%
+  mutate(perfect_mixing = case_when(
+    type == "iLISI" ~ sapply(variable, function(v) perfect_ilisi(meta[[v]])),
+    TRUE ~ NA_real_),
+    frac_of_perfect = median_lisi / perfect_mixing)
+lisi_summary
+write.csv(lisi_summary, file.path(out_dir, "lisi_summary.csv"), row.names = FALSE)
+```
+
+### UMAP before vs after
+
+```{r umap-before-after}
+scs_merged <- RunUMAP(scs_merged, reduction = "pca", dims = 1:ndim,
+                      reduction.name = "umap_pca", reduction.key = "UMAPPCA_",
+                      seed.use = 20200204)
+
+p_u1 <- DimPlot(scs_merged, reduction = "umap_pca", group.by = dataset_col) +
+  ggtitle("Before Harmony (PCA)")
+p_u2 <- DimPlot(scs_merged, reduction = "umap", group.by = dataset_col) +
+  ggtitle("After Harmony")
+p_umap <- p_u1 | p_u2
+p_umap
+ggsave(file.path(out_dir, "umap_before_after_by_dataset.png"), p_umap,
+       width = 14, height = 6, bg = "white")
+```
+
+## 5. Neighbourhood mixing and cluster composition
+
+Uses the kNN graph already built in 01 (on the Harmony embedding). For each
+metacell: what fraction of its neighbours come from a different dataset?
+
+```{r mixing}
+graph_name <- grep("_nn$", Graphs(scs_merged), value = TRUE)[1]
+G <- as(scs_merged[[graph_name]], "dgCMatrix")
+Matrix::diag(G) <- 0
+G <- Matrix::drop0(G)
+
+ds <- factor(meta[[dataset_col]])
+D  <- Matrix::sparse.model.matrix(~ 0 + ds)
+nbr_counts <- as.matrix(G %*% D)
+own <- nbr_counts[cbind(seq_len(nrow(nbr_counts)), as.integer(ds))]
+meta$frac_other_dataset <- 1 - own / pmax(rowSums(nbr_counts), 1)
+scs_merged$frac_other_dataset <- meta$frac_other_dataset
+
+# Reference: what a perfectly mixed neighbourhood would give
+expected_other <- 1 - sum(prop.table(table(ds))^2)
+
+p_mix <- FeaturePlot(scs_merged, "frac_other_dataset", reduction = "umap") +
+  ggtitle(sprintf("Fraction of neighbours from other dataset (perfect mixing ~ %.2f)",
+                  expected_other))
+p_mix
+ggsave(file.path(out_dir, "frac_other_dataset_umap.png"), p_mix, width = 8, height = 6, bg = "white")
+
+# Cluster composition by dataset
+comp <- meta %>%
+  dplyr::count(cluster = .data[[cluster_col]], dataset = .data[[dataset_col]]) %>%
+  group_by(cluster) %>% mutate(prop = n / sum(n)) %>% ungroup()
+
+p_comp <- ggplot(comp, aes(cluster, prop, fill = dataset)) +
+  geom_col() + theme_classic() +
+  labs(y = "Fraction of metacells", title = "Cluster composition by dataset")
+p_comp
+ggsave(file.path(out_dir, "cluster_composition_by_dataset.png"), p_comp, width = 8, height = 5, bg = "white")
+
+n_dataset_specific <- comp %>% group_by(cluster) %>%
+  summarise(max_prop = max(prop), .groups = "drop") %>%
+  summarise(n = sum(max_prop > 0.9)) %>% pull(n)
+n_dataset_specific  # clusters >90% from one dataset (unintegrated)
+```
+
+### Riemondy subpopulation composition of each integrated cluster
+
+If Ghasemi metacells land in clusters that contain Riemondy SHH-A/B/C metacells,
+that is a first biological anchor for annotating them.
+
+```{r label-composition}
+if (has_label) {
+  sub <- meta[!is.na(meta[[label_col]]), ]
+  tab <- table(sub[[cluster_col]], sub[[label_col]])
+  tab_prop <- prop.table(tab, 1)
+
+  n_ghasemi <- table(meta[[cluster_col]][meta[[dataset_col]] != "Riemondy"])
+  ann_row <- data.frame(n_non_Riemondy = as.numeric(n_ghasemi[rownames(tab_prop)]),
+                        row.names = rownames(tab_prop))
+
+  pheatmap(tab_prop, annotation_row = ann_row, cluster_cols = FALSE,
+           display_numbers = round(tab_prop, 2),
+           main = "Riemondy subpopulation fraction per integrated cluster",
+           filename = file.path(out_dir, "cluster_vs_riemondy_subpop.png"),
+           width = 8, height = 6)
+  tab_prop
+}
+```
+
+## 6. Scorecard (appends one row per run)
+
+```{r scorecard}
+row <- data.frame(
+  timestamp = format(Sys.time(), "%Y-%m-%d %H:%M"),
+  run = run_label,
+  n_metacells = ncol(scs_merged),
+  n_clusters = length(unique(meta[[cluster_col]])),
+  n_shared_features = nrow(scs_merged),
+  iLISI_dataset_after = lisi_summary$median_lisi[lisi_summary$variable == dataset_col &
+                                                  lisi_summary$stage == "After (Harmony)"],
+  iLISI_dataset_perfect = perfect_ilisi(meta[[dataset_col]]),
+  iLISI_patient_after = lisi_summary$median_lisi[lisi_summary$variable == patient_col &
+                                                  lisi_summary$stage == "After (Harmony)"],
+  cLISI_label_before = if (has_label) lisi_summary$median_lisi[lisi_summary$type == "cLISI" &
+                           lisi_summary$stage == "Before (PCA)"] else NA,
+  cLISI_label_after = if (has_label) lisi_summary$median_lisi[lisi_summary$type == "cLISI" &
+                           lisi_summary$stage == "After (Harmony)"] else NA,
+  median_frac_other_nbrs = median(meta$frac_other_dataset),
+  expected_frac_other_nbrs = expected_other,
+  n_dataset_specific_clusters = n_dataset_specific
+)
+
+score_path <- file.path(out_dir, "integration_scorecard.csv")
+if (file.exists(score_path)) {
+  row <- bind_rows(read.csv(score_path, stringsAsFactors = FALSE), row)
+}
+write.csv(row, score_path, row.names = FALSE)
+tail(row, 5)
+```

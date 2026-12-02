@@ -16,6 +16,8 @@ library(ggplot2)
 library(ComplexHeatmap)
 library(circlize)
 library(tibble)
+library(harmony)
+library(Seurat)
 
 ```
 
@@ -69,7 +71,8 @@ scs_merged <- RunHarmony(
   scs_merged,
   group.by.vars = c("dataset", "pt_id"),
   theta = c(5, 2),
-  max_iter = 20
+  lambda = 1,
+  max_iter = 50
 )
 
 ndim <- 30
@@ -134,6 +137,8 @@ ggsave(file.path(here(),
        width = 12,
        height = 10,
        bg = "white")
+
+saveRDS(scs_merged, file.path(here(), "Integration", "results", "scs_merged.rds"))
 
 
 ```
